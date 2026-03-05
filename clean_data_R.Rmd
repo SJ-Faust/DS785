@@ -1,0 +1,140 @@
+---
+title: "clean_data" 
+author: "Sharon Faust"
+date: "2026-02-25"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Read in the combined tran/alert file created by the python script
+```{r input}
+base_path <- "C:/Users/12624/SFOneDrive/OneDrive/UWO - Data Science Masters/DS785 - Capstone/Code"
+tran_alert_df <- read.csv(file.path(base_path, "tran_alert_df.csv"))
+```
+
+## check the df structure for needed revisions 
+```{r pressure, echo=FALSE}
+str(tran_alert_df)
+```
+
+## set indicator variables as logical, intentionally leaving tx_isSAR as integer 0/1
+```{r}
+to_logical <- function(x) {
+  x <- trimws(x)
+  x[x == ""] <- NA
+  tolower(x) %in% c("true", "t", "1", "yes", "y")
+}
+
+tran_alert_df$dest_isSAR <- to_logical(tran_alert_df$dest_isSAR)
+tran_alert_df$is_alert_tx <- to_logical(tran_alert_df$is_alert_tx)
+tran_alert_df$is_alert_tx_in_window <- to_logical(tran_alert_df$is_alert_tx_in_window)
+tran_alert_df$orig_isSAR <- to_logical(tran_alert_df$orig_isSAR)
+```
+
+## set the date as date type
+```{r}
+tran_alert_df$tran_date <- as.Date(tran_alert_df$tran_date)  # format "YYYY-MM-DD" fits your data
+```
+
+## set these columns as character so they aren't incorrectly considered numeric
+```{r}
+id_cols <- c("nameOrig","nameDest","tran_alertID","orig_alertID","dest_alertID",
+             "orig_modelID","dest_modelID")
+
+tran_alert_df[id_cols] <- lapply(tran_alert_df[id_cols], as.character)
+```
+
+## standardize NA
+```{r}
+tran_alert_df$tran_alertID[tran_alert_df$tran_alertID == "-1"] <- NA
+tran_alert_df$orig_reason[trimws(tran_alert_df$orig_reason) == ""] <- NA
+tran_alert_df$orig_isSAR[is.na(tran_alert_df$orig_alertID)] <- NA
+```
+
+## set strings as factors
+```{r}
+tran_alert_df$type <- as.factor(tran_alert_df$type)
+
+tran_alert_df$dest_reason <- as.character(tran_alert_df$dest_reason)
+tran_alert_df$dest_reason[trimws(tran_alert_df$dest_reason) == ""] <- NA
+tran_alert_df$dest_reason <- factor(tran_alert_df$dest_reason)
+```
+
+## Review for problem data
+```{r}
+# Exact duplicate rows
+anyDuplicated(tran_alert_df)
+
+# SAR distribution
+table(tran_alert_df$tx_isSAR)
+
+# Logical field distribution
+table(tran_alert_df$is_alert_tx, useNA="ifany")
+table(tran_alert_df$dest_isSAR, useNA="ifany")
+table(tran_alert_df$orig_isSAR, useNA="ifany")
+
+# Negative amounts (should be 0)
+sum(tran_alert_df$amount < 0)
+
+# Check for impossible balances based on AMLSim behavior
+sum(tran_alert_df$newbalanceOrig < 0)
+sum(tran_alert_df$newbalanceDest < 0)
+
+```
+
+## Review results
+```{r}
+str(tran_alert_df)
+sapply(tran_alert_df, class)
+colSums(is.na(tran_alert_df))
+sum(tran_alert_df$tx_isSAR)
+```
+## review outliers
+```{r}
+summary(tran_alert_df$amount)
+quantile(tran_alert_df$amount, probs = c(0.95, 0.99, 0.999))
+```
+
+## time-based split is best for aml data
+```{r}
+# Sort by time (step = number of days from base date)
+tran_alert_df <- tran_alert_df[order(tran_alert_df$step), ]
+
+# 80% time cutoff
+cutoff <- quantile(tran_alert_df$step, 0.8)
+
+train_df <- subset(tran_alert_df, step <= cutoff)
+test_df  <- subset(tran_alert_df, step > cutoff)
+```
+
+## check splits for temporal drift
+```{r}
+nrow(train_df)
+nrow(test_df)
+
+mean(train_df$tx_isSAR)
+mean(test_df$tx_isSAR)
+
+tran_alert_df$step_bin <- cut(tran_alert_df$step, breaks=5)
+aggregate(tx_isSAR ~ step_bin, data=tran_alert_df, mean)
+# yes, there is drift
+
+#number of SAR trans in test df - 234 is still enough to work with
+sum(test_df$tx_isSAR)
+```
+
+## review histogram of amount for skew
+```{r}
+library(ggformula)
+
+tran_alert_df %>%
+  gf_histogram(~amount)
+```
+
+
+```{r}
+
+```
