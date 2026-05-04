@@ -1,0 +1,1028 @@
+---
+title: "modeling_data" 
+author: "Sharon Faust"
+date: "2026-02-25"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+#imports
+```{r}
+library(corrplot)
+library(RColorBrewer)
+library(ggformula)
+library(dplyr)
+```
+
+## Modeling starts here.
+## This assumes the environment from previous work is still available.
+
+# create model df based on EDA and feature engineering
+```{r}
+
+model_df <- tran_df %>%
+  select(
+    SAR_flag,          # target variable
+    
+    log_amount,        # transaction magnitude
+    orig_tx_ratio,     # transaction relative to balance
+    pair_tx_count,     # repeated account relationships
+    
+    step,              # temporal behavior
+    
+    oldbalanceOrig,    # account balance context
+    oldbalanceDest,
+    
+    starts_with("type")  # transaction type indicators
+  )
+
+model_df$type <- NULL
+
+model_df <- model_df %>%
+  select(-typeACH_CREDIT)
+
+str(model_df)
+summary(model_df)
+```
+
+
+## time-based split is best for aml data
+```{r}
+#sort by time (step)
+model_df <- model_df[order(model_df$step), ]
+
+# 80 train / 20 test
+split_index <- floor(0.8 * nrow(model_df))
+
+train_df <- model_df[1:split_index, ]
+test_df  <- model_df[(split_index + 1):nrow(model_df), ]
+
+log_train_df <- train_df
+log_test_df <- test_df
+```
+
+
+## Develop and evaluate models
+
+# starting with logistic regression for the baseline
+# fit the model on trainining data
+
+```{r}
+fit_glm = glm(SAR_flag ~ ., data = train_df, family = "binomial")
+```
+
+#review summary and vif - multiple variables with p < 0.001, multicollinearity not a concern, 
+
+```{r}
+summary(fit_glm)
+
+library(car)
+vif(fit_glm)
+```
+
+
+#no information rate
+#not useful here because we know the data is highly imbalanced with only a small fraction of sar trans. accuracy is misleading for aml
+```{r}
+test_df %>%
+  group_by(SAR_flag) %>%
+  summarise(n())
+
+nir <- max(prop.table(table(test_df$SAR_flag)))
+nir
+```
+
+#performance on test data
+```{r}
+predictions = predict(fit_glm, 
+                      newdata = test_df,
+                      type = "response")
+```
+
+```{r}
+my_predictions = round(predictions,2)
+test_data = cbind(test_df, my_predictions)
+test_data
+
+sar_data <- test_data %>% 
+  filter(SAR_flag == 1)
+
+nonsar_data <- test_data %>% 
+  filter(SAR_flag == 0)
+```
+
+```{r}
+summary(sar_data$my_predictions)
+summary(nonsar_data$my_predictions)
+```
+
+# confusion matrix with multiple probability thresholds to find the sweet spot
+```{r}
+print("confusion 0.5")
+conf_mat5 = table(predictions > 0.5, test_df$SAR_flag)
+conf_mat5
+
+print("confusion 0.4")
+conf_mat4 = table(predictions > 0.4, test_df$SAR_flag)
+conf_mat4
+
+print("confusion 0.3")
+conf_mat3 = table(predictions > 0.3, test_df$SAR_flag)
+conf_mat3
+
+print("confusion 0.2")
+conf_mat2 = table(predictions > 0.2, test_df$SAR_flag)
+conf_mat2
+TN <- conf_mat2["FALSE","0"]
+FN <- conf_mat2["FALSE","1"]
+FP <- conf_mat2["TRUE","0"]
+TP <- conf_mat2["TRUE","1"]
+
+TN
+FN
+FP
+TP
+```
+
+
+#table for side-by-side comparison of precision, recall & accuracy 
+```{r}
+thresholds <- c(0.5, 0.4, 0.3, 0.2, 0.15, 0.1)
+
+results <- data.frame()
+
+for(t in thresholds){
+
+  cm <- table(predictions > t, log_test_df$SAR_flag)
+
+  TN <- cm["FALSE","0"]
+  FN <- cm["FALSE","1"]
+  FP <- cm["TRUE","0"]
+  TP <- cm["TRUE","1"]
+
+  recall <- TP/(TP+FN)
+  precision <- TP/(TP+FP)
+  accuracy <- (TP + TN)/(TP + TN + FP + FN)
+
+  results <- rbind(results,
+                   data.frame(
+                     Threshold = t,
+                     SAR_Detected = TP,
+                     False_Negatives = FN,
+                     False_Positives = FP,
+                     Recall = recall,
+                     Precision = precision
+                     ))
+}
+
+results$Recall <- round(results$Recall,3)
+results$Precision <- round(results$Precision,3)
+
+results
+
+```
+
+
+```{r}
+test_df %>%
+  gf_boxplot(predictions ~ factor(SAR_flag)) %>%
+  gf_labs(title = "Predicted Probability by SAR Status",
+          x = "SAR Flag", y = "Predicted Probability")
+```
+
+#Review ROC curve
+```{r}
+library(pROC)
+
+logistic_roc = roc(response = test_df$SAR_flag, 
+                   predictor = predictions)
+#plot.roc(logistic_roc)
+auc(logistic_roc)
+
+plot(logistic_roc, main = paste("ROC Curve (AUC =", round(auc(logistic_roc),3), ")"))
+```
+
+#Review the precision-recall curve, more informative for highly imbalanced data like aml
+```{r}
+library(PRROC)
+
+pr <- pr.curve(scores.class0 = predictions[log_test_df$SAR_flag==1],
+               scores.class1 = predictions[log_test_df$SAR_flag==0],
+               curve = TRUE)
+
+#plot(pr)
+plot(pr, main = paste("Logistic Regression Precision-Recall Curve (AUC =", 
+                      round(pr$auc.integral, 3), ")"))
+
+log_pr_auc <- pr$auc.integral
+
+```
+
+
+
+
+
+# save key info for later comparisons - repeat standard for next models 
+```{r}
+log_model <- fit_glm
+log_pred_prob <- predictions
+log_roc <- logistic_roc
+log_threshold_results <- results
+log_auc <- auc(log_roc)
+log_pr <- pr
+#log_pr_auc saved earlier
+```
+
+## next random forest
+
+#random forest use
+rf_model
+rf_pred_prob
+rf_roc
+rf_auc
+rf_pr_auc
+rf_threshold_results
+
+#a column was added to test_df in the previous steps. taking a fresh cut. seed not needed because the cut is temporanl, not random.
+```{r}
+# Sort by time (step = number of days from base date)
+model_df <- model_df[order(model_df$step), ]
+
+# 80% time cutoff
+cutoff <- quantile(model_df$step, 0.8)
+
+train_df <- subset(model_df, step <= cutoff)
+test_df  <- subset(model_df, step > cutoff)
+
+train_df$SAR_flag <- factor(train_df$SAR_flag, levels = c(0, 1),
+                            labels = c("NoSAR", "SAR"))
+test_df$SAR_flag  <- factor(test_df$SAR_flag, levels = c(0, 1),
+                            labels = c("NoSAR", "SAR"))
+```
+
+```{r}
+library(randomForest)
+library(caret)
+```
+
+
+```{r}
+set.seed(1231)
+
+model_all = (SAR_flag ~ .)
+data_used = train_df
+
+ctrl = trainControl(method = "cv", number = 5,
+                    classProbs = TRUE,
+                    summaryFunction = twoClassSummary,
+                    sampling = "down")
+
+cat("Start time:", format(Sys.time(), "%H:%M:%S"), "\n")
+rf_model = train(model_all, 
+             data = data_used,
+             method = "rf",
+             metric = "ROC",
+             tuneGrid = expand.grid(mtry = c(2, 4, 6, 8, 14)),
+             trControl = ctrl,
+             ntree = 500)
+
+cat("End time:", format(Sys.time(), "%H:%M:%S"), "\n")
+
+rf_model
+
+```
+
+
+```{r}
+plot(rf_model$finalModel)
+legend("topright", 
+       colnames(rf_model$finalModel$err.rate), 
+       col = 1:3, lty = 1:3)
+
+```
+
+
+```{r}
+rf_pred_prob <- predict(rf_model,
+                        newdata = test_df,
+                        type = "prob")[, "SAR"]
+
+```
+
+```{r}
+rf_roc = roc(response = test_df$SAR_flag, 
+                   predictor = rf_pred_prob)
+
+rf_auc = auc(rf_roc)
+
+plot(rf_roc, main = paste("Random Forest AUC (AUC =", round(rf_auc,3), ")"))
+```
+
+```{r}
+min_sar  <- min(rf_pred_prob[test_df$SAR_flag == "SAR"])
+max_nonsar <- max(rf_pred_prob[test_df$SAR_flag == "NoSAR"])
+
+min_sar
+max_nonsar
+
+print(rf_auc, digits = 10)
+```
+
+
+```{r}
+varImp(rf_model)
+varImpPlot(rf_model$finalModel)
+```
+
+#is pair_tx_count taking over too much?
+```{r}
+#same ctrl and data used, just diferent model
+set.seed(1231)
+model_no_pair = (SAR_flag ~ . -pair_tx_count)
+
+cat("Start time:", format(Sys.time(), "%H:%M:%S"), "\n")
+rf_model_no_pair = train(model_no_pair, 
+             data = data_used,
+             method = "rf",
+             metric = "ROC",
+             tuneGrid = expand.grid(mtry = c(2, 4, 6, 8, 14)),
+             trControl = ctrl,
+             ntree = 500)
+
+cat("End time:", format(Sys.time(), "%H:%M:%S"), "\n")
+
+```
+
+```{r}
+rf_model_no_pair
+
+varImp(rf_model_no_pair)
+varImpPlot(rf_model_no_pair$finalModel)
+```
+
+#still strong performance without pair_tx_count
+```{r}
+rf_pred_prob_no_pair <- predict(rf_model_no_pair,
+                        newdata = test_df,
+                        type = "prob")[, "SAR"]
+
+
+rf_roc_no_pair = roc(response = test_df$SAR_flag, 
+                   predictor = rf_pred_prob_no_pair)
+
+rf_auc_no_pair = auc(rf_roc_no_pair)
+
+plot(rf_roc_no_pair, main = paste("Random Forest AUC (AUC =", round(rf_auc_no_pair,3), ")"))
+
+```
+
+```{r}
+rf_pr <- pr.curve(scores.class0 = rf_pred_prob[test_df$SAR_flag== "SAR"],
+               scores.class1 = rf_pred_prob[test_df$SAR_flag== "NoSAR"],
+               curve = TRUE)
+
+rf_pr_auc <- rf_pr$auc.integral
+
+plot(rf_pr, main = paste("Random Forest Precision-Recall Curve (AUC =", 
+                      round(rf_pr_auc, 3), ")"))
+
+```
+
+```{r}
+#rf_thresholds <- c(0.5, 0.4, 0.3, 0.2)  #<- going down is bad here
+rf_thresholds <- c(0.5, 0.6, 0.7, 0.8, 0.85, 0.9)
+
+rf_threshold_results <- data.frame()
+
+for(t in rf_thresholds){
+
+  cm <- table(rf_pred_prob > t, test_df$SAR_flag)
+
+  TN <- cm["FALSE","NoSAR"]
+  FN <- cm["FALSE","SAR"]
+  FP <- cm["TRUE","NoSAR"]
+  TP <- cm["TRUE","SAR"]
+
+  recall <- TP / (TP + FN)
+  precision <- TP / (TP + FP)
+  accuracy <- (TP + TN)/(TP + TN + FP + FN)
+
+  rf_threshold_results <- rbind(
+    rf_threshold_results,
+    data.frame(
+      Threshold = t,
+      SAR_Detected = TP,
+      False_Negatives = FN,
+      False_Positives = FP,
+      Recall = recall,
+      Precision = precision
+    )
+  )
+}
+
+rf_threshold_results$Recall <- round(rf_threshold_results$Recall, 3)
+rf_threshold_results$Precision <- round(rf_threshold_results$Precision, 3)
+
+rf_threshold_results
+```
+
+```{r}
+data.frame(rf_pred_prob = rf_pred_prob, SAR_flag = test_df$SAR_flag) %>%
+  gf_violin(rf_pred_prob ~ SAR_flag, fill = ~SAR_flag) %>%
+  gf_labs(
+    title = "Random Forest Predicted Probability by SAR Status",
+    x = "SAR Flag",
+    y = "Predicted Probability"
+  ) +
+  scale_fill_manual(values = c("Non-SAR" = "#8FA6B8",
+                               "SAR" = "#D95F02")) +
+  theme(legend.position = "none")
+```
+
+```{r}
+```
+
+```{r}
+```
+
+# on to xgboost
+
+#xgboost use:
+xgb_model
+xgb_pred_prob
+xgb_roc
+xgb_auc
+xgb_pr_auc
+xgb_threshold_results
+
+```{r}
+library(xgboost)
+```
+
+#this takes about 10 minutes to run
+```{r}
+set.seed(1231)
+
+model_all = (SAR_flag ~ .)
+data_used = train_df
+
+test_nround  <- c(100, 200, 300)
+test_depth   <- c(2, 3, 4)
+test_eta     <- c(0.05, 0.1, 0.2)
+test_gamma   <- c(0, 1)
+test_tree    <- c(0.8)
+test_child   <- c(1, 5)
+test_sample  <- c(0.8)
+
+ctrl = trainControl(method = "cv", number = 5,
+                    classProbs = TRUE,
+                    summaryFunction = twoClassSummary,
+                    sampling = "down")
+
+cat("Start time:", format(Sys.time(), "%H:%M:%S"), "\n")
+
+xgb_model = train(model_all, 
+             data = data_used,
+             method = "xgbTree",
+             tuneGrid = expand.grid(nrounds = test_nround, 
+                                    max_depth = test_depth, 
+                                    eta = test_eta, 
+                                    gamma = test_gamma, 
+                                    colsample_bytree = test_tree, 
+                                    min_child_weight = test_child, 
+                                    subsample = test_sample),
+             verbosity = 0, 
+             metric = "ROC",
+             trControl = ctrl)
+
+cat("End time:", format(Sys.time(), "%H:%M:%S"), "\n")
+
+xgb_model
+
+```
+
+```{r}
+varImp(xgb_model)
+xgb_model$bestTune
+```
+
+```{r}
+xgb_import_matrix = xgb.importance(model = xgb_model$finalModel)
+xgb.plot.importance(xgb_import_matrix)
+```
+
+
+
+#ROC
+```{r}
+xgb_pred_prob <- predict(xgb_model,
+                        newdata = test_df,
+                        type = "prob")[, "SAR"]
+
+xgb_roc = roc(response = test_df$SAR_flag, 
+                   predictor = xgb_pred_prob)
+
+xgb_auc = auc(xgb_roc)
+
+plot(xgb_roc, main = paste("XGBoost AUC (AUC =", round(xgb_auc,3), ")"))
+```
+
+#precision & recall per threshold (confusion matrix)
+```{r}
+xgb_thresholds <- c(0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9)
+
+xgb_threshold_results <- data.frame()
+
+for(t in xgb_thresholds){
+
+  cm <- table(xgb_pred_prob > t, test_df$SAR_flag)
+
+  TN <- cm["FALSE","NoSAR"]
+  FN <- cm["FALSE","SAR"]
+  FP <- cm["TRUE","NoSAR"]
+  TP <- cm["TRUE","SAR"]
+
+  recall <- TP / (TP + FN)
+  precision <- TP / (TP + FP)
+  accuracy <- (TP + TN)/(TP + TN + FP + FN)
+
+  xgb_threshold_results <- rbind(
+    xgb_threshold_results,
+    data.frame(
+      Threshold = t,
+      SAR_Detected = TP,
+      False_Negatives = FN,
+      False_Positives = FP,
+      Recall = recall,
+      Precision = precision
+    )
+  )
+}
+
+xgb_threshold_results$Recall <- round(xgb_threshold_results$Recall, 3)
+xgb_threshold_results$Precision <- round(xgb_threshold_results$Precision, 3)
+
+xgb_threshold_results
+```
+
+#PR curve
+```{r}
+xgb_pr <- pr.curve(scores.class0 = xgb_pred_prob[test_df$SAR_flag== "SAR"],
+               scores.class1 = xgb_pred_prob[test_df$SAR_flag== "NoSAR"],
+               curve = TRUE)
+
+xgb_pr_auc <- xgb_pr$auc.integral
+plot(xgb_pr, main = paste("XGBoost Precision-Recall Curve (AUC =", 
+                      round(xgb_pr_auc, 3), ")"))
+
+
+```
+
+```{r}
+data.frame(xgb_pred_prob = xgb_pred_prob, SAR_flag = test_df$SAR_flag) %>%
+  gf_violin(xgb_pred_prob ~ SAR_flag, fill = ~SAR_flag) %>%
+  gf_labs(
+    title = "XGBoost Predicted Probability by SAR Status",
+    x = "SAR Flag",
+    y = "Predicted Probability"
+  ) +
+  scale_fill_manual(values = c("Non-SAR" = "#8FA6B8",
+                               "SAR" = "#D95F02")) +
+  theme(legend.position = "none")
+```
+#review errors - false positives & false negatives
+#random forest
+```{r}
+rf_conf_mat = table(rf_pred_prob > 0.6, test_df$SAR_flag)
+rf_conf_mat
+
+rf_fp_cases <- test_df[rf_pred_prob > 0.6 & test_df$SAR_flag == "NoSAR", ]
+
+rf_fn_cases <- test_df[rf_pred_prob <= 0.6 & test_df$SAR_flag == "SAR", ]
+
+rf_fn_cases
+```
+
+#...and xgboost
+#both missed the same one transaction
+```{r}
+xgb_conf_mat = table(xgb_pred_prob > 0.8, test_df$SAR_flag)
+xgb_conf_mat
+
+xgb_fp_cases <- test_df[xgb_pred_prob > 0.8 & test_df$SAR_flag == "NoSAR", ]
+
+xgb_fn_cases <- test_df[xgb_pred_prob <= 0.8 & test_df$SAR_flag == "SAR", ]
+
+xgb_fn_cases
+```
+# how about logistic regression? all missed the same one item, logistic regression missed more tho.
+
+```{r}
+log_conf_mat = table(log_pred_prob > 0.15, log_test_df$SAR_flag)
+log_conf_mat
+
+log_fp_cases <- log_test_df[log_pred_prob > 0.15 & log_test_df$SAR_flag == 0, ]
+
+log_fn_cases <- log_test_df[log_pred_prob <= 0.15 & log_test_df$SAR_flag == 1, ]
+
+log_fn_cases
+```
+
+#after visually reviewing the common false negative transaction (just the one), it was obvious it didn't match common aml behaviors, which is why it was missed. but could i show that in a graph?  
+#i wanted a way to visually represent the FN transaction compared to other transactions in the test_df based on the top variables from varImp (pair_tx_count & oldbalanceDest). 
+#the code for these two graphs was developed after multiple chatgpt queries and some trial and error. i gave chatgpt the structure of my test_df. then asked for ways to chart the single FN transaction compared to all other transactions in test_df based on pair_tx_count and oldbalanceDest. 
+
+```{r}
+results_df <- test_df
+
+results_df$pred_prob <- xgb_pred_prob
+results_df$pred <- ifelse(results_df$pred_prob >= 0.6, "SAR", "NoSAR")
+
+false_neg <- results_df %>%
+  filter(pred == "NoSAR" & SAR_flag == "SAR")
+
+gf_point(oldbalanceDest ~ pair_tx_count,
+         data = results_df,
+         color = ~SAR_flag,
+         alpha = 0.15) %>%
+  gf_point(oldbalanceDest ~ pair_tx_count,
+           data = false_neg,
+           color = "red",
+           size = 4) %>%
+  gf_labs(
+    title = "False Negative Location in Feature Space",
+    x = "Pair Transaction Count",
+    y = "Destination Account Balance"
+  ) %>%
+  gf_refine(scale_y_log10())
+```
+
+
+
+```{r}
+false_neg_both <- rbind(
+  transform(false_neg, SAR_flag = "SAR"),
+  transform(false_neg, SAR_flag = "NoSAR")
+)
+
+gf_point(oldbalanceDest ~ pair_tx_count,
+         data = results_df,
+         alpha = 0.3) %>%
+  gf_point(oldbalanceDest ~ pair_tx_count,
+           data = false_neg_both,
+           color = "red",
+           size = 4) %>%
+  gf_facet_wrap(~SAR_flag) %>%
+  gf_labs(
+    title = "False Negative Aligns with NoSAR Behavior",
+    x = "Pair Transaction Count",
+    y = "Destination Account Balance"
+  ) %>%
+  gf_refine(scale_y_log10())
+```
+
+#starting association rules 
+#for explanation, not predicting
+```{r}
+library(arules)
+```
+
+# first set-up the data appropriately, numeric values won't work
+```{r}
+rules_df <- model_df
+
+summary(rules_df)
+```
+
+#sar_flag
+```{r}
+rules_df$SAR_flag <- factor(rules_df$SAR_flag,
+                           levels = c(0,1),
+                           labels = c("NoSAR", "SAR"))
+```
+
+
+#log_amount
+```{r}
+rules_df$log_amount_bin <- discretize(
+  rules_df$log_amount,
+  method = "fixed",
+  breaks = c(0, 4.9, 7.2, 9.0, Inf),
+  labels = c("Low", "Medium", "High", "VeryHigh"),
+  ordered = TRUE
+)
+```
+
+#verify bins make sense
+```{r}
+aggregate(SAR_flag ~ log_amount_bin, rules_df, mean)
+table(rules_df$log_amount_bin, rules_df$SAR_flag)
+```
+
+#orig_tx_ratio
+```{r}
+rules_df$orig_tx_ratio_bin <- discretize(
+  rules_df$orig_tx_ratio,
+  method = "fixed",
+  breaks = c(0, 0.01, 0.10, 0.40, 0.75, Inf),
+  labels = c("VerySmall", "Small", "Medium", "Large", "VeryLarge"),
+  ordered = TRUE
+)
+```
+
+#verify bins make sense
+```{r}
+aggregate(SAR_flag ~ orig_tx_ratio_bin, rules_df, mean)
+table(rules_df$orig_tx_ratio_bin, rules_df$SAR_flag)
+```
+
+#pair_tx_count
+```{r}
+rules_df$pair_tx_count_bin <- discretize(
+  rules_df$pair_tx_count,
+  method = "fixed",
+  breaks = c(1, 2, 4, 10, Inf),
+  labels = c("Single", "Few", "Repeated", "Frequent"),
+  ordered = TRUE
+)
+
+```
+
+#verify bins make sense
+```{r}
+aggregate(SAR_flag ~ pair_tx_count_bin, rules_df, mean)
+table(rules_df$pair_tx_count_bin, rules_df$SAR_flag)
+```
+
+#oldbalanceOrig
+```{r}
+rules_df$oldbalanceOrig_bin <- discretize(
+  rules_df$oldbalanceOrig,
+  method = "fixed",
+  breaks = c(0, 1, 1000, 10000, 50000, 250000, Inf),
+  labels = c("Zero", "VeryLow", "Low", "Medium", "High", "VeryHigh"),
+  ordered = TRUE
+)
+```
+
+#verify bins
+```{r}
+aggregate(SAR_flag ~ oldbalanceOrig_bin, rules_df, mean)
+table(rules_df$oldbalanceOrig_bin, rules_df$SAR_flag)
+```
+
+#oldbalanceDest
+```{r}
+rules_df$oldbalanceDest_bin <- discretize(
+  rules_df$oldbalanceDest,
+  method = "fixed",
+  breaks = c(0, 1, 10000, 100000, 500000, 1000000, 5000000, Inf),
+  labels = c("Zero", "VeryLow", "Low", "Medium", "High", "VeryHigh", "UltraHigh"),
+  ordered = TRUE
+)
+```
+
+#verify bins
+```{r}
+aggregate(SAR_flag ~ oldbalanceDest_bin, rules_df, mean)
+table(rules_df$oldbalanceDest_bin, rules_df$SAR_flag)
+```
+
+#type
+```{r}
+rules_df$type <- case_when(
+  rules_df$typeWIRE_DOMESTIC == 1 ~ "WIRE_DOMESTIC",
+  rules_df$typeINTERNAL_TRANSFER == 1 ~ "INTERNAL_TRANSFER",
+  rules_df$typeCARD_POS == 1 ~ "CARD_POS",
+  rules_df$typeCARD_CNP == 1 ~ "CARD_CNP",
+  rules_df$typeACH_DEBIT == 1 ~ "ACH_DEBIT",
+  rules_df$typeP2P == 1 ~ "P2P",
+  rules_df$typeATM_WITHDRAWAL == 1 ~ "ATM_WITHDRAWAL",
+  TRUE ~ "OTHER"
+)
+
+rules_df$type <- as.factor(rules_df$type)
+```
+
+
+```{r}
+table(rules_df$type)
+```
+#keep only what is needed
+```{r}
+rules_df <- rules_df[, c(
+  "SAR_flag",
+  "type",
+  "pair_tx_count_bin",
+  "log_amount_bin",
+  "orig_tx_ratio_bin",
+  "oldbalanceOrig_bin",
+  "oldbalanceDest_bin"
+)]
+
+```
+
+#confirm df is appropriate for association rules
+```{r}
+str(rules_df)
+```
+
+```{r}
+rules_trans = as(rules_df, "transactions")
+
+sar_rules <- apriori(
+  rules_trans,
+  parameter = list(
+    support = 0.001,     # ↓ critical change
+    confidence = 0.1,    # ↓ critical change
+    maxlen = 4,
+    minlen = 3
+  ),
+  appearance = list(
+    rhs = c("SAR_flag=SAR"),
+    default = "lhs"
+  )
+)
+
+summary(sar_rules)
+
+```
+
+
+```{r}
+inspect(sar_rules)
+```
+
+
+```{r}
+library(arulesViz)
+
+```
+
+
+```{r}
+
+```
+
+
+```{r}
+
+```
+
+
+# AI assist. I showed ChatGPT an image of my rough chart and asked for a way to shorten the wording for the rules. That led to a conversation about how to improve the appearance of the chart for the presentation. 
+```{r}
+library(stringr)
+
+top_rules <- sort(sar_rules, by = "lift")
+
+rule_labels <- labels(top_rules)
+
+rule_labels <- gsub("\\{", "", rule_labels)
+rule_labels <- gsub("\\}", "", rule_labels)
+rule_labels <- gsub(" => ", "  \u2192  ", rule_labels)
+
+rule_labels <- gsub("pair_tx_count_bin=Single", "Pair: Single", rule_labels)
+rule_labels <- gsub("oldbalanceOrig_bin=High", "Orig bal: High", rule_labels)
+rule_labels <- gsub("oldbalanceDest_bin=Zero", "Dest bal: Zero", rule_labels)
+rule_labels <- gsub("orig_tx_ratio_bin=Small", "Ratio: Small", rule_labels)
+rule_labels <- gsub("orig_tx_ratio_bin=Medium", "Tx/bal ratio: Medium", rule_labels)
+rule_labels <- gsub("log_amount_bin=High", "Log amt: High", rule_labels)
+rule_labels <- gsub("type=INTERNAL_TRANSFER", "Type: Internal transfer", rule_labels)
+rule_labels <- gsub("SAR_flag=SAR", "SAR", rule_labels)
+
+# add line breaks after commas for readability
+rule_labels <- gsub(", ", "\n", rule_labels, fixed = TRUE)
+
+# optional wrap
+rule_labels <- str_wrap(rule_labels, width = 40)
+
+lift_vals <- quality(top_rules)$lift
+
+par(mar = c(5, 18, 4, 2))
+
+bar_colors <- rep("#0072B2", length(lift_vals))
+bar_colors[1] <- "#D55E00"   # highlight top rule
+
+bp <- barplot(
+  rev(lift_vals),
+  names.arg = rev(rule_labels),
+  col = rev(bar_colors),
+  horiz = TRUE,
+  las = 1,
+  xlab = "Lift",
+  main = "SAR Driven by First-Time Transactions & Low-Balance Destinations",
+  cex.names = 0.9,
+  xlim = c(0, max(lift_vals) * 1.05)
+)
+
+```
+
+#AI assist. This started with a simple approach from Stack Overflow. I showed ChatGPT to rough chart and asked for recommendations to make it better for the presentation.   
+```{r}
+plot(
+  log_pr,
+  main = "Precision-Recall Curves by Model",
+  xlab = "Recall",
+  ylab = "Precision",
+  lwd = 2,
+  color = "black",
+  auc.main = FALSE
+)
+
+plot(rf_pr,  add = TRUE, lwd = 2, col = "blue")
+plot(xgb_pr, add = TRUE, lwd = 2, col = "orange")
+
+legend(
+  "bottomleft",
+  legend = c(
+    paste0("Logistic Regression (AUC = ", round(log_pr_auc, 3), ")"),
+    paste0("Random Forest (AUC = ", round(rf_pr_auc, 3), ")"),
+    paste0("XGBoost (AUC = ", round(xgb_pr_auc, 3), ")")
+  ),
+  col = c("black", "blue", "orange"),
+  lwd = 2,
+  bty = "n"
+)
+```
+```{r}
+plot(
+  log_pr,
+  main = "Precision-Recall Performance",
+  xlab = "Recall",
+  ylab = "Precision",
+  lwd = 2,
+  col = "gray40",
+  auc.main = FALSE
+)
+
+plot(rf_pr,  add = TRUE, lwd = 2, col = "#8FA6B8")
+plot(xgb_pr, add = TRUE, lwd = 3, col = "#D95F02")
+
+legend(
+  "bottomleft",
+  legend = c(
+    paste0("Logistic: ", round(log_pr_auc, 3)),
+    paste0("Random Forest: ", round(rf_pr_auc, 3)),
+    paste0("XGBoost: ", round(xgb_pr_auc, 3))
+  ),
+  col = c("gray40", "#8FA6B8", "#D95F02"),
+  lwd = c(2, 2, 3),
+  bty = "n",
+  cex = 0.9
+)
+
+```
+
+
+#AI assist. I showed ChatGPT my variable importance chart from XGBoost and asked for a recommendation to make it more suitable for a presentation.
+```{r}
+
+# convert to df
+imp_df <- as.data.frame(xgb_import_matrix)
+
+# keep top 10
+imp_df <- imp_df %>%
+  arrange(desc(Gain)) %>%
+  dplyr::slice(1:10) 
+
+# plot
+gf_col(
+  Gain ~ reorder(Feature, Gain),
+  data = imp_df,
+  fill = ~Gain
+) +
+  coord_flip() +
+  labs(
+    title = "XGBoost Feature Importance",
+    x = "Feature",
+    y = "Gain"
+  ) +
+  scale_fill_gradient(
+    low = "#0072B2",
+    high = "#D55E00"
+  ) +
+  theme(theme_minimal()) +
+  theme(legend.position = "none")
+```
+
+```{r}
+imp <- xgb.importance(model = xgb_model$finalModel)
+
+top5 <- imp %>%
+  slice_max(Gain, n = 5)
+
+ggplot(top5, aes(x = reorder(Feature, Gain), y = Gain,
+                 fill = Feature == "pair_tx_count")) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("#8FA6B8", "#D95F02"), guide = "none") +
+  labs(
+    title = "Top Predictive Features",
+    x = "",
+    y = "Gain"
+  )
+```

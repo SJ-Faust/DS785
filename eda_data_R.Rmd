@@ -1,0 +1,238 @@
+---
+title: "eda_data" 
+author: "Sharon Faust"
+date: "2026-02-25"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## EDA and feature engineering starts here
+## This assumes environment from data cleaning is still active.
+
+
+```{r}
+library(ggformula)
+```
+
+## reviewing log amount distribution too
+```{r}
+tran_df %>%
+  gf_histogram(~log1p(amount), bins=100) %>%
+  gf_labs(title = "Distribution of Log Transaction Amounts",
+          x = "Log Transaction Amount",
+          y = "Count")
+```
+# quick review of account balances 
+```{r}
+tran_df %>%
+  gf_histogram(~oldbalanceOrig, bins=100) %>%
+  gf_labs(title = "Distribution of oldbalanceOrig")
+
+tran_df %>%
+  gf_histogram(~newbalanceOrig, bins=100) %>%
+  gf_labs(title = "Distribution of newbalanceOrig")
+
+tran_df %>%
+  gf_histogram(~oldbalanceDest, bins=100) %>%
+  gf_labs(title = "Distribution of oldbalanceDest")
+
+tran_df %>%
+  gf_histogram(~newbalanceDest, bins=100) %>%
+  gf_labs(title = "Distribution of newbalanceDest")
+
+```
+#based on the log amount histogram, adding log amount as a feature. not adding the log balances.
+```{r}
+tran_df$log_amount <- log1p(tran_df$amount)
+
+```
+
+#converting tx_isSAR to factor for clearer graphics 
+```{r}
+tran_df$tx_isSAR <- factor(tran_df$tx_isSAR,
+                           levels = c(0,1),
+                           labels = c("Non-SAR","SAR"))
+```
+
+
+#compare sar vs non-sar log amounts - higher median amounts, larger variability, more extreme values?
+#SAR - median amount is greater, narrower box, significant overlap
+```{r}
+tran_df %>%
+  gf_boxplot(log_amount ~ tx_isSAR, fill = ~tx_isSAR) %>%
+  gf_labs(title = "Log Transaction Amount vs SAR status",
+          x = "SAR status",
+          y = "Log Transaction Amount") +
+  scale_fill_manual(values = c("Non-SAR" = "#8FA6B8",
+                               "SAR" = "#D95F02")) +
+  theme(legend.position = "none")
+```
+
+
+
+#sar transactions by step(time) - data shows the sar transactions happen in burst which is consistent with known aml behavior.
+
+```{r}
+#need to re-add the 0/1 flag for the aggregate
+tran_df$SAR_flag <- ifelse(tran_df$tx_isSAR == "SAR", 1, 0)
+
+step_summary <- aggregate(SAR_flag ~ step, tran_df, sum)
+
+step_summary %>%
+  gf_line(SAR_flag ~ step) %>%
+  gf_labs(title = "Number of SAR Transactions by Step",
+          x = "Simulation Step",
+          y = "SAR Count")
+```
+
+# SAR rate by transaction type - difficult to read due to small number of SAR items, trying another graph
+```{r}
+tran_df %>%
+  gf_bar(~ type, fill = ~ tx_isSAR, position = "fill") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(y = "Proportion of Transactions")
+```
+# this is easier to interpret - add ordering for presentation
+```{r}
+library(dplyr)
+sar_rate <- aggregate(SAR_flag ~ type, tran_df, mean)
+
+sar_rate %>%
+  mutate(type = reorder(type, SAR_flag)) %>%  
+  gf_col(SAR_flag ~ type, fill = ~SAR_flag) +
+  scale_fill_gradient(low = "#8FA6B8", high = "#D95F02") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none") +
+  labs(
+    title = "SAR Rate by Transaction Type",
+    x = "Transaction Type",
+    y = "SAR Rate")
+
+```
+# convert type text to indicators per channel using one-hot encoding
+```{r}
+type_dummies <- model.matrix(~ type - 1, data = tran_df)
+tran_df <- cbind(tran_df, type_dummies)
+```
+
+# review transaction amount relative to account balance
+```{r}
+# add ratio first
+tran_df$orig_tx_ratio <- tran_df$amount / (tran_df$oldbalanceOrig + 1)
+
+tran_df %>%
+  gf_boxplot(orig_tx_ratio ~ tx_isSAR, fill = ~tx_isSAR) %>%
+  gf_labs(title = "Transaction / Balance Ratio",
+          x = "SAR Status",
+          y = "Transaction / Balance Ratio") +
+  scale_fill_manual(values = c("Non-SAR" = "#8FA6B8",
+                               "SAR" = "#D95F02")) +
+  theme(legend.position = "none")
+```
+
+
+#transaction velocity review - aml items typically happen quickly, but difference isn't significant and not unlike payday behavior. 
+```{r}
+sorted_df <- tran_df[order(tran_df$nameOrig, tran_df$step), ]
+
+grouped_df <- sorted_df %>%
+  group_by(nameOrig) %>%
+  mutate(time_since_last_tx = step - lag(step)) %>%
+  ungroup()
+
+grouped_df %>%
+  gf_boxplot(log1p(time_since_last_tx) ~ tx_isSAR) %>%
+  gf_labs(
+    title = "Time Since Previous Transaction",
+    x = "Transaction Label",
+    y = "Step Difference"
+  )
+
+```
+
+#reviewing repeated transaction pairs based on accounts involved (nameOrig & nameDest)
+```{r}
+# add a pair_id to the df
+tran_df$pair_id <- paste(tran_df$nameOrig, tran_df$nameDest, sep = "_")
+
+# count transactions per pair
+pair_counts <- aggregate(step ~ pair_id, tran_df, length)
+names(pair_counts)[2] <- "pair_tx_count"
+
+gf_histogram(~ pair_tx_count, data = pair_counts, bins = 50) |>
+  gf_labs(
+    title = "Repeated Transactions Between Account Pairs",
+    x = "Number of Transactions Between Same Accounts",
+    y = "Count"
+  )
+```
+
+#add pair counts to df 
+```{r}
+tran_df <- merge(tran_df, pair_counts, by = "pair_id", all.x = TRUE)
+```
+
+#check unique destination accounts per origin to capture network connectivity (core AML concept)
+```{r}
+dest_counts <- aggregate(nameDest ~ nameOrig, tran_df, function(x) length(unique(x)))
+names(dest_counts)[2] <- "unique_destinations"
+
+dest_counts %>%
+gf_histogram(~ unique_destinations, bins = 50) |>
+  gf_labs(
+    title = "Unique Destination Accounts per Origin Account",
+    x = "Number of Unique Destinations",
+    y = "Count"
+  )
+```
+
+#check correlations
+```{r}
+library(corrplot)
+library(RColorBrewer)
+
+corr_vars <- tran_df %>%
+  select(
+    amount,
+    log_amount,
+    oldbalanceOrig,
+    newbalanceOrig,
+    oldbalanceDest,
+    newbalanceDest,
+    orig_tx_ratio,
+    pair_tx_count,
+    SAR_flag
+  )
+
+correlations <- cor(corr_vars, use = "pairwise.complete.obs")
+
+corrplot(
+  correlations,
+  type = "upper",
+  order = "hclust",
+  col = rev(brewer.pal(n = 8, name = "RdYlBu"))
+)
+```
+
+
+
+```{r}
+gf_histogram(~ (pair_tx_count + 1), 
+             data = tran_df, 
+             fill = ~tx_isSAR,
+             alpha = 0.5,
+             bins = 50) %>%
+  gf_refine(coord_cartesian(xlim = c(0, 100)),
+    scale_fill_manual(values = c("Non-SAR" = "#8FA6B8", "SAR" = "#D95F02"))
+            ) %>%
+  gf_labs(
+    title = "Pair Transaction Count Distribution by SAR Status",
+    x = "Pair Transaction Count",
+    y = "Count",
+    fill = "SAR Status"
+  )
+```
+

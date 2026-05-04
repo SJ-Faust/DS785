@@ -85,7 +85,7 @@ sum(tran_alert_df$newbalanceDest < 0)
 
 ```
 
-## Review results
+## Review results 
 ```{r}
 str(tran_alert_df)
 sapply(tran_alert_df, class)
@@ -134,6 +134,23 @@ tran_alert_df %>%
   gf_histogram(~amount)
 ```
 
+
+#make a copy to keep the original
+```{r}
+tran_df <- tran_alert_df
+```
+
+
+## reviewing transaction amount distribution 
+```{r}
+library(ggformula)
+
+tran_df %>%
+  gf_histogram(~amount, bins=100) %>%
+  gf_labs(title = "Distribution of Transaction Amounts",
+          x = "Transaction Amount",
+          y = "Count")
+```
 
 ```{r}
 

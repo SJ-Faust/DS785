@@ -1,0 +1,38 @@
+---
+title: "final_charts"
+author: "Sharon Faust"
+date: "2026-04-24"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(patchwork)
+library(gridExtra)
+```
+
+# this works assuming the environment is still available after all the other code is run
+```{r}
+p1 <- tran_df %>%
+  gf_histogram(~amount, bins=100) +
+  labs(title = "Transaction Amount",
+          x = "Transaction Amount",
+          y = "Count")
+
+p2 <- tran_df %>%
+  gf_histogram(~log1p(amount), bins=100) +
+  labs(title = "Log Transaction Amount",
+          x = "Log Transaction Amount",
+          y = "Count")
+
+combined_plot <- grid.arrange(p1, p2, ncol=2)
+
+
+```
+
+```{r}
+combined_plot
+```
